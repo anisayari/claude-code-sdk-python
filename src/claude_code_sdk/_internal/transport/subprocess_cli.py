@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from subprocess import PIPE
@@ -16,6 +17,7 @@ from ..._errors import CLIConnectionError, CLINotFoundError, ProcessError
 from ..._errors import CLIJSONDecodeError as SDKJSONDecodeError
 from ...types import ClaudeCodeOptions
 from . import Transport
+from ._json_stream import JsonStream
 
 
 class SubprocessCLITransport(Transport):
@@ -133,7 +135,9 @@ class SubprocessCLITransport(Transport):
             if self._process.stdout:
                 self._stdout_stream = TextReceiveStream(self._process.stdout)
             if self._process.stderr:
-                self._stderr_stream = TextReceiveStream(self._process.stderr)
+                self._stderr_stream = TextReceiveStream(
+                    self._process.stderr, errors="replace"
+                )
 
         except FileNotFoundError as e:
             raise CLINotFoundError(f"Claude Code not found at: {self._cli_path}") from e
@@ -168,125 +172,55 @@ class SubprocessCLITransport(Transport):
         if not self._process or not self._stdout_stream:
             raise CLIConnectionError("Not connected")
 
-        stderr_lines = []
+        stderr_tail = ""
+        parser = JsonStream()
+        debug_json = os.getenv("CLAUDE_CODE_DEBUG_JSON", "").lower() == "true"
+        decode_error: SDKJSONDecodeError | None = None
 
         async def read_stderr() -> None:
-            """Read stderr in background."""
+            """Drain diagnostics concurrently without retaining an unbounded log."""
+            nonlocal stderr_tail
             if self._stderr_stream:
                 try:
-                    async for line in self._stderr_stream:
-                        stderr_lines.append(line.strip())
+                    async for chunk in self._stderr_stream:
+                        stderr_tail = (stderr_tail + chunk)[-65536:]
                 except anyio.ClosedResourceError:
                     pass
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(read_stderr)
-
             try:
-                json_buffer = ""
-                brace_count = 0
-                bracket_count = 0
-                in_string = False
-                escape_next = False
-                MAX_BUFFER_SIZE = 50 * 1024 * 1024  # 50MB limit
-                
-                debug_json = os.environ.get("CLAUDE_CODE_DEBUG_JSON", "").lower() == "true"
-                
-                async for line in self._stdout_stream:
-                    line_str = line.strip()
-                    if not line_str:
-                        continue
-                    
+                async for chunk in self._stdout_stream:
                     if debug_json:
-                        print(f"[DEBUG] Line: {line_str[:100]}...")
-                        print(f"[DEBUG] Buffer size: {len(json_buffer)}, Braces: {brace_count}, Brackets: {bracket_count}, In string: {in_string}")
-
-                    # Check buffer size before adding
-                    if len(json_buffer) + len(line_str) > MAX_BUFFER_SIZE:
-                        # Buffer too large, likely a streaming issue
-                        raise SDKJSONDecodeError(
-                            f"JSON buffer exceeded {MAX_BUFFER_SIZE} bytes. Response too large.",
-                            ValueError("Buffer overflow")
+                        print(
+                            f"[DEBUG] Received {len(chunk)} characters", file=sys.stderr
                         )
-                    
-                    # Add line to buffer
-                    if json_buffer:
-                        json_buffer += "\n" + line_str
-                    else:
-                        json_buffer = line_str
-                    
-                    # Count braces and brackets to detect complete JSON
-                    # Only process the new line, not the entire buffer
-                    i = 0
-                    while i < len(line_str):
-                        char = line_str[i]
-                        
-                        if in_string:
-                            if escape_next:
-                                escape_next = False
-                            elif char == '\\':
-                                escape_next = True
-                            elif char == '"':
-                                in_string = False
-                        else:
-                            if char == '"':
-                                in_string = True
-                            elif char == '{':
-                                brace_count += 1
-                            elif char == '}':
-                                brace_count -= 1
-                            elif char == '[':
-                                bracket_count += 1
-                            elif char == ']':
-                                bracket_count -= 1
-                        
-                        i += 1
-                    
-                    # Check if we have a complete JSON object
-                    if json_buffer and brace_count == 0 and bracket_count == 0 and not in_string:
-                        try:
-                            data = json.loads(json_buffer)
-                            try:
-                                yield data
-                            except GeneratorExit:
-                                # Handle generator cleanup gracefully
-                                return
-                            # Reset buffer and counters
-                            json_buffer = ""
-                            brace_count = 0
-                            bracket_count = 0
-                            in_string = False
-                            escape_next = False
-                        except json.JSONDecodeError as e:
-                            # If it starts with JSON but fails to parse, it might be incomplete
-                            if json_buffer.startswith("{") or json_buffer.startswith("["):
-                                # Only continue if we haven't exceeded reasonable size
-                                if len(json_buffer) < MAX_BUFFER_SIZE:
-                                    continue
-                                else:
-                                    # Too large and still invalid
-                                    raise SDKJSONDecodeError(json_buffer[:1000] + "...", e) from e
-                            else:
-                                # Not JSON, reset buffer and counters
-                                json_buffer = ""
-                                brace_count = 0
-                                bracket_count = 0
-                                in_string = False
-                                escape_next = False
-                                continue
-
+                    for data in parser.feed(chunk):
+                        yield data
+                parser.finish()
+            except UnicodeDecodeError as exc:
+                decode_error = SDKJSONDecodeError("Invalid UTF-8 from CLI", exc)
+                tg.cancel_scope.cancel()
+            except SDKJSONDecodeError as exc:
+                # Raise outside the task group to keep the public exception type.
+                decode_error = exc
+                tg.cancel_scope.cancel()
+            except GeneratorExit:
+                tg.cancel_scope.cancel()
+                return
             except anyio.ClosedResourceError:
-                pass
+                tg.cancel_scope.cancel()
 
-        await self._process.wait()
-        if self._process.returncode is not None and self._process.returncode != 0:
-            stderr_output = "\n".join(stderr_lines)
-            if stderr_output and "error" in stderr_output.lower():
-                raise ProcessError(
-                    "CLI process failed",
-                    exit_code=self._process.returncode,
-                    stderr=stderr_output,
-                )
+        if decode_error is not None:
+            raise decode_error
+
+        exit_code = await self._process.wait()
+        if exit_code != 0:
+            raise ProcessError(
+                "CLI process failed",
+                exit_code=exit_code,
+                stderr=stderr_tail.strip() or None,
+            )
 
     def is_connected(self) -> bool:
         """Check if subprocess is running."""
