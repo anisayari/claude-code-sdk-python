@@ -101,6 +101,7 @@ class TestSubprocessCLITransport:
                 mock_process.returncode = None
                 mock_process.terminate = MagicMock()
                 mock_process.wait = AsyncMock()
+                mock_process.aclose = AsyncMock()
                 mock_process.stdout = MagicMock()
                 mock_process.stderr = MagicMock()
                 mock_exec.return_value = mock_process
@@ -117,6 +118,7 @@ class TestSubprocessCLITransport:
 
                 await transport.disconnect()
                 mock_process.terminate.assert_called_once()
+                mock_process.aclose.assert_awaited_once()
 
         anyio.run(_test)
 

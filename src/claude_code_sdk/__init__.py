@@ -1,7 +1,7 @@
 """Claude SDK for Python."""
 
-import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
 from ._errors import (
     ClaudeSDKError,
@@ -55,7 +55,7 @@ __all__ = [
 
 async def query(
     *, prompt: str, options: ClaudeCodeOptions | None = None
-) -> AsyncIterator[Message]:
+) -> AsyncGenerator[Message, None]:
     """
     Query Claude Code.
 
@@ -94,9 +94,9 @@ async def query(
     if options is None:
         options = ClaudeCodeOptions()
 
-    os.environ["CLAUDE_CODE_ENTRYPOINT"] = "sdk-py"
-
     client = InternalClient()
-
-    async for message in client.process_query(prompt=prompt, options=options):
-        yield message
+    async with aclosing(
+        client.process_query(prompt=prompt, options=options)
+    ) as messages:
+        async for message in messages:
+            yield message

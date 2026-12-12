@@ -1,6 +1,7 @@
 """Internal client implementation."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 from ..types import (
@@ -26,7 +27,7 @@ class InternalClient:
 
     async def process_query(
         self, prompt: str, options: ClaudeCodeOptions
-    ) -> AsyncIterator[Message]:
+    ) -> AsyncGenerator[Message, None]:
         """Process a query through transport."""
 
         transport = SubprocessCLITransport(prompt=prompt, options=options)
@@ -34,10 +35,11 @@ class InternalClient:
         try:
             await transport.connect()
 
-            async for data in transport.receive_messages():
-                message = self._parse_message(data)
-                if message:
-                    yield message
+            async with aclosing(transport.receive_messages()) as records:
+                async for data in records:
+                    message = self._parse_message(data)
+                    if message:
+                        yield message
 
         finally:
             await transport.disconnect()

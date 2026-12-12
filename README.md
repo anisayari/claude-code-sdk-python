@@ -50,6 +50,28 @@ async for message in query(prompt="Tell me a joke", options=options):
     print(message)
 ```
 
+### Stopping a query early
+
+If you plan to break out of a stream, use `contextlib.aclosing` to release the local CLI process as soon as the block exits. A timeout can also wrap a single read.
+
+```python
+from contextlib import aclosing
+
+import anyio
+from claude_code_sdk import AssistantMessage, query
+
+
+async def first_response(prompt):
+    async with aclosing(query(prompt=prompt)) as messages:
+        while True:
+            with anyio.fail_after(30):
+                message = await anext(messages, None)
+            if message is None or isinstance(message, AssistantMessage):
+                return message
+```
+
+Closing the stream stops the local process. It cannot undo work already performed or charges already incurred.
+
 ### Using Tools
 
 ```python

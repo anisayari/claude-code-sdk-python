@@ -4,7 +4,8 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import suppress
 from pathlib import Path
 from subprocess import PIPE
 from typing import Any
@@ -145,76 +146,89 @@ class SubprocessCLITransport(Transport):
             raise CLIConnectionError(f"Failed to start Claude Code: {e}") from e
 
     async def disconnect(self) -> None:
-        """Terminate subprocess."""
-        if not self._process:
+        """Reap the CLI and release both pipes, including after cancellation."""
+        process = self._process
+        if not process:
             return
-
-        if self._process.returncode is None:
-            try:
-                self._process.terminate()
-                with anyio.fail_after(5.0):
-                    await self._process.wait()
-            except TimeoutError:
-                self._process.kill()
-                await self._process.wait()
-            except ProcessLookupError:
-                pass
 
         self._process = None
         self._stdout_stream = None
         self._stderr_stream = None
 
+        with anyio.CancelScope(shield=True):
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+            # Closing the pipes also releases a child blocked writing to a full pipe.
+            with anyio.move_on_after(5.0) as timeout:
+                await process.aclose()
+            if timeout.cancel_called and process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+
     async def send_request(self, messages: list[Any], options: dict[str, Any]) -> None:
         """Not used for CLI transport - args passed via command line."""
 
-    async def receive_messages(self) -> AsyncIterator[dict[str, Any]]:
+    async def receive_messages(self) -> AsyncGenerator[dict[str, Any], None]:
         """Receive messages from CLI."""
-        if not self._process or not self._stdout_stream:
+        process = self._process
+        if not process or not self._stdout_stream:
             raise CLIConnectionError("Not connected")
 
         stderr_tail = ""
         parser = JsonStream()
         debug_json = os.getenv("CLAUDE_CODE_DEBUG_JSON", "").lower() == "true"
-        decode_error: SDKJSONDecodeError | None = None
+        stdout = aiter(self._stdout_stream)
+        stderr = aiter(self._stderr_stream) if self._stderr_stream else None
 
         async def read_stderr() -> None:
             """Drain diagnostics concurrently without retaining an unbounded log."""
             nonlocal stderr_tail
-            if self._stderr_stream:
-                try:
-                    async for chunk in self._stderr_stream:
+            if stderr is not None:
+                with suppress(anyio.ClosedResourceError):
+                    while (chunk := await anext(stderr, None)) is not None:
                         stderr_tail = (stderr_tail + chunk)[-65536:]
+
+        # Never suspend at a yield inside an AnyIO task group. A caller may use
+        # a different timeout or task for the next read, or close the stream early.
+        finished = False
+        while not finished:
+            batch: list[dict[str, Any]] = []
+            decode_error: SDKJSONDecodeError | None = None
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(read_stderr)
+                try:
+                    while not batch:
+                        chunk = await anext(stdout, None)
+                        if chunk is None:
+                            parser.finish()
+                            finished = True
+                            break
+                        if debug_json:
+                            print(
+                                f"[DEBUG] Received {len(chunk)} characters",
+                                file=sys.stderr,
+                            )
+                        batch.extend(parser.feed(chunk))
+                except UnicodeDecodeError as exc:
+                    decode_error = SDKJSONDecodeError("Invalid UTF-8 from CLI", exc)
+                except SDKJSONDecodeError as exc:
+                    decode_error = exc
                 except anyio.ClosedResourceError:
-                    pass
+                    finished = True
+                    tg.cancel_scope.cancel()
 
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(read_stderr)
-            try:
-                async for chunk in self._stdout_stream:
-                    if debug_json:
-                        print(
-                            f"[DEBUG] Received {len(chunk)} characters", file=sys.stderr
-                        )
-                    for data in parser.feed(chunk):
-                        yield data
-                parser.finish()
-            except UnicodeDecodeError as exc:
-                decode_error = SDKJSONDecodeError("Invalid UTF-8 from CLI", exc)
-                tg.cancel_scope.cancel()
-            except SDKJSONDecodeError as exc:
-                # Raise outside the task group to keep the public exception type.
-                decode_error = exc
-                tg.cancel_scope.cancel()
-            except GeneratorExit:
-                tg.cancel_scope.cancel()
-                return
-            except anyio.ClosedResourceError:
-                tg.cancel_scope.cancel()
+                # On normal EOF collect all remaining diagnostics before wait().
+                if not finished:
+                    tg.cancel_scope.cancel()
 
-        if decode_error is not None:
-            raise decode_error
+            for data in batch:
+                yield data
+            if decode_error is not None:
+                raise decode_error
 
-        exit_code = await self._process.wait()
+        exit_code = await process.wait()
         if exit_code != 0:
             raise ProcessError(
                 "CLI process failed",
