@@ -4,14 +4,15 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import AsyncGenerator
+from codecs import getincrementaldecoder
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import suppress
 from pathlib import Path
 from subprocess import PIPE
 from typing import Any
 
 import anyio
-from anyio.abc import Process
+from anyio.abc import ByteReceiveStream, Process
 from anyio.streams.text import TextReceiveStream
 
 from ..._errors import CLIConnectionError, CLINotFoundError, ProcessError
@@ -19,6 +20,23 @@ from ..._errors import CLIJSONDecodeError as SDKJSONDecodeError
 from ...types import ClaudeCodeOptions
 from . import Transport
 from ._json_stream import JsonStream
+
+
+async def _decode_stdout(stream: ByteReceiveStream) -> AsyncIterator[str]:
+    """Decode pipe fragments strictly, including a partial code point at EOF."""
+    decoder = getincrementaldecoder("utf-8")()
+    async for chunk in stream:
+        try:
+            text = decoder.decode(chunk)
+        except UnicodeDecodeError as exc:
+            # One read can contain valid records followed by a corrupt byte.
+            # The decoder includes any pending bytes in the failing input.
+            if exc.start:
+                yield exc.object[: exc.start].decode("utf-8")
+            raise
+        if text:
+            yield text
+    decoder.decode(b"", final=True)
 
 
 class SubprocessCLITransport(Transport):
@@ -35,7 +53,7 @@ class SubprocessCLITransport(Transport):
         self._cli_path = str(cli_path) if cli_path else self._find_cli()
         self._cwd = str(options.cwd) if options.cwd else None
         self._process: Process | None = None
-        self._stdout_stream: TextReceiveStream | None = None
+        self._stdout_stream: AsyncIterator[str] | None = None
         self._stderr_stream: TextReceiveStream | None = None
 
     def _find_cli(self) -> str:
@@ -134,7 +152,7 @@ class SubprocessCLITransport(Transport):
             )
 
             if self._process.stdout:
-                self._stdout_stream = TextReceiveStream(self._process.stdout)
+                self._stdout_stream = _decode_stdout(self._process.stdout)
             if self._process.stderr:
                 self._stderr_stream = TextReceiveStream(
                     self._process.stderr, errors="replace"
